@@ -8,7 +8,7 @@ import uuid
 from collections import defaultdict
 from datetime import timedelta
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 
 SERVICE_DIR = Path(__file__).resolve().parents[1]
@@ -39,6 +39,7 @@ fake_config.DOOR_CACHE_MAX_AGE = 30
 fake_config.DEADLINE_SWEEP_INTERVAL = 15
 fake_config.DOOR_CONFIRM_ATTEMPTS = 1
 fake_config.DOOR_CONFIRM_DELAY = 0
+fake_config.BUTTON_CONFIRM_SECONDS = 0
 fake_config.BUTTON_DEVICES = {
     "button-test-01": {"token": "test-token", "door_ids": ["door-1"]}
 }
@@ -144,6 +145,13 @@ class StateStoreTests(unittest.TestCase):
         result = {"door_id": "door-1", "locked": False}
         self.store.complete_button_request(request_id, "unlocked_180", result)
         self.assertEqual(self.store.get_button_request(request_id)["result"], result)
+
+    def test_pruning_retains_unresolved_requests(self):
+        old = utc_now() - timedelta(days=2)
+        self.store.begin_button_request("pending", "button", "door", old)
+        self.store.save_button_request("complete", "button", "door", "locked", {}, old)
+        self.assertEqual(self.store.prune_button_requests(), 1)
+        self.assertIsNotNone(self.store.get_button_request("pending"))
 
 
 class ButtonApiTests(unittest.TestCase):
@@ -273,6 +281,291 @@ class ButtonApiTests(unittest.TestCase):
         self.assertFalse(response.get_json()["locked"])
         self.assertIsNotNone(door_app.state_store.get_timed_unlock("door-1"))
 
+    def test_delayed_confirmation_only_repeats_reads(self):
+        clock = [0.0]
+        def sleep(seconds):
+            clock[0] += seconds
+        def live(_):
+            return {"lockRule": "lock" if clock[0] >= 4 else "unlock"}
+        with patch.object(door_app.time, "monotonic", side_effect=lambda: clock[0]), \
+             patch.object(door_app.time, "sleep", side_effect=sleep), \
+             patch.object(door_app, "_find_live_door", side_effect=live):
+            result = door_app._command_and_confirm("door-1", True, settle_seconds=10)
+        self.assertEqual(result["lockRule"], "lock")
+        self.assertEqual(door_app.access_api.lock_calls, 1)
+        self.assertGreaterEqual(clock[0], 4)
+
+    def pending(self, locked, old=False):
+        request_id = str(uuid.uuid4())
+        door_app.state_store.begin_button_request(request_id, "button-test-01", "door-1",
+            utc_now() - timedelta(minutes=2) if old else None)
+        door_app.state_store.set_button_intent(request_id, {
+            "target_locked": locked, "prior_timer": door_app.state_store.get_timed_unlock("door-1")})
+        return request_id
+
+    def test_pending_lock_reconciles_without_another_command(self):
+        self.post_toggle()
+        request_id = self.pending(True)
+        door_app.access_api.doors["door-1"]["door_lock_relay_status"] = "lock"
+        response = self.post_toggle(request_id)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.get_json()["replayed"])
+        self.assertEqual(door_app.access_api.lock_calls, 0)
+        self.assertIsNone(door_app.state_store.get_timed_unlock("door-1"))
+
+    def test_pending_retry_during_original_operation_is_retryable(self):
+        request_id = self.pending(True)
+        lock = door_app._get_door_lock("door-1")
+        lock.acquire()
+        try:
+            response = self.post_toggle(request_id)
+        finally:
+            lock.release()
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.get_json()["error"], "request is still being reconciled")
+
+    def recovery(self, request_id, headers=None):
+        return self.client.get('/api/button/v1/state',
+            query_string={'door_id': 'door-1', 'request_id': request_id},
+            headers=self.headers if headers is None else headers)
+
+    def test_network_recovery_reads_original_outcome_not_current_state(self):
+        request_id = str(uuid.uuid4())
+        self.post_toggle(request_id)
+        self.post_toggle() # Door is now locked but original request unlocked it.
+        calls = (door_app.access_api.lock_calls, door_app.access_api.unlock_calls, door_app.access_api.list_calls)
+        door_app._door_cache_refreshed_at = None
+        response = self.recovery(request_id)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()['request_status'], 'completed')
+        self.assertFalse(response.get_json()['locked'])
+        self.assertEqual(calls, (door_app.access_api.lock_calls, door_app.access_api.unlock_calls, door_app.access_api.list_calls))
+
+    def test_network_recovery_unknown_and_pending_never_execute(self):
+        request_id = self.pending(True)
+        self.assertEqual(self.recovery(request_id).get_json()['request_status'], 'pending')
+        self.assertEqual(self.recovery(str(uuid.uuid4())).get_json()['request_status'], 'unknown')
+        self.assertEqual(door_app.access_api.lock_calls, 0)
+        self.assertEqual(door_app.access_api.unlock_calls, 0)
+        self.assertEqual(door_app.state_store.get_button_request(request_id)['action_taken'], 'pending')
+
+    def test_network_recovery_requires_auth_scope_and_valid_id(self):
+        request_id = str(uuid.uuid4())
+        door_app.state_store.begin_button_request(request_id, 'foreign-device', 'door-1')
+        self.assertEqual(self.recovery(request_id).status_code, 404)
+        self.assertEqual(self.recovery(request_id, {}).status_code, 401)
+        self.assertEqual(self.recovery('bad').status_code, 400)
+
+    def test_network_recovery_returns_explicit_operator_resolution(self):
+        request_id = self.pending(True)
+        door_app.state_store.complete_button_request(request_id, 'operator_reconciled_locked',
+            {'locked': True, 'lock_at': None})
+        result = self.recovery(request_id).get_json()
+        self.assertEqual(result['request_status'], 'operator_resolved')
+        self.assertEqual(result['request_id'], request_id)
+        self.assertTrue(result['locked'])
+
+    def test_failed_confirmation_then_late_state_reconciles_once(self):
+        self.post_toggle()
+        door_app.access_api.fail_lock = True
+        request_id = str(uuid.uuid4())
+        self.assertEqual(self.post_toggle(request_id).status_code, 503)
+        self.assertTrue(door_app.state_store.get_button_request(request_id)["result"]["target_locked"])
+        door_app.access_api.doors["door-1"]["door_lock_relay_status"] = "lock"
+        self.assertEqual(self.post_toggle(request_id).status_code, 200)
+        self.assertEqual(door_app.access_api.lock_calls, 1)
+        self.assertIsNone(door_app.state_store.get_timed_unlock("door-1"))
+
+    def test_foreign_pending_request_cannot_be_reconciled(self):
+        request_id = str(uuid.uuid4())
+        door_app.state_store.begin_button_request(request_id, "other-device", "door-1")
+        door_app.state_store.set_button_intent(request_id, {"target_locked": True, "prior_timer": None})
+        self.assertEqual(self.post_toggle(request_id).status_code, 409)
+        self.assertEqual(door_app.state_store.get_button_request(request_id)["action_taken"], "pending")
+
+    def test_pending_unlock_preserves_original_deadline(self):
+        request_id = self.pending(False)
+        now = utc_now()
+        timer = door_app.state_store.save_timed_unlock("door-1", "Main", now,
+            now + timedelta(hours=3), 180, "button:button-test-01", request_id)
+        door_app.access_api.doors["door-1"]["door_lock_relay_status"] = "unlock"
+        response = self.post_toggle(request_id)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["lock_at"], timer["lock_at"])
+        self.assertEqual(door_app.access_api.unlock_calls, 0)
+
+    def test_old_or_legacy_pending_is_not_reinterpreted(self):
+        request_id = self.pending(True, old=True)
+        self.assertEqual(self.post_toggle(request_id).status_code, 409)
+        legacy = str(uuid.uuid4())
+        door_app.state_store.begin_button_request(legacy, "button-test-01", "door-1")
+        self.assertEqual(self.post_toggle(legacy).status_code, 409)
+        self.assertEqual(door_app.access_api.lock_calls, 0)
+
+    def test_reconciliation_does_not_clear_replacement_timer(self):
+        request_id = self.pending(True)
+        now = utc_now()
+        timer = door_app.state_store.save_timed_unlock("door-1", "Main", now,
+            now + timedelta(hours=1), 60, "web")
+        self.assertEqual(self.post_toggle(request_id).status_code, 409)
+        self.assertEqual(door_app.state_store.get_timed_unlock("door-1"), timer)
+
+    def test_pending_unlock_without_own_timer_stays_pending(self):
+        request_id = self.pending(False)
+        door_app.access_api.doors["door-1"]["door_lock_relay_status"] = "unlock"
+        self.assertEqual(self.post_toggle(request_id).status_code, 409)
+        self.assertEqual(door_app.access_api.unlock_calls, 0)
+
+    def test_failed_button_unlock_keeps_deadline_for_delayed_effect(self):
+        door_app.access_api.fail_unlock = True
+        response = self.post_toggle()
+        self.assertEqual(response.status_code, 503)
+        self.assertIsNotNone(door_app.state_store.get_timed_unlock("door-1"))
+
+    def test_audit_failure_does_not_leave_success_pending(self):
+        door_app.audit_helper.write.side_effect = RuntimeError("audit unavailable")
+        request_id = str(uuid.uuid4())
+        self.assertEqual(self.post_toggle(request_id).status_code, 503)
+        replay = self.post_toggle(request_id)
+        self.assertEqual(replay.status_code, 200)
+        self.assertEqual(door_app.access_api.unlock_calls, 1)
+
+    def fail_button_unlock(self):
+        door_app.access_api.fail_unlock = True
+        request_id = str(uuid.uuid4())
+        self.assertEqual(self.post_toggle(request_id).status_code, 503)
+        door_app.access_api.fail_unlock = False
+        return request_id
+
+    def test_background_unlock_retry_preserves_exact_deadline(self):
+        request_id = self.fail_button_unlock()
+        original = door_app.state_store.get_timed_unlock('door-1')
+        self.assertEqual(door_app._recover_pending_requests(), 1)
+        self.assertEqual(door_app.state_store.get_timed_unlock('door-1'), original)
+        self.assertEqual(door_app.access_api.unlock_calls, 2)
+        self.assertEqual(self.recovery(request_id).get_json()['request_status'], 'completed')
+        self.assertEqual(door_app._recover_pending_requests(), 0)
+        self.assertEqual(door_app.access_api.unlock_calls, 2)
+
+    def test_background_lock_retry_clears_timer_only_when_confirmed(self):
+        self.post_toggle()
+        timer = door_app.state_store.get_timed_unlock('door-1')
+        door_app.access_api.fail_lock = True
+        request_id = str(uuid.uuid4())
+        self.assertEqual(self.post_toggle(request_id).status_code, 503)
+        self.assertEqual(door_app._recover_pending_requests(), 0)
+        self.assertEqual(door_app.state_store.get_timed_unlock('door-1'), timer)
+        door_app.access_api.fail_lock = False
+        self.assertEqual(door_app._recover_pending_requests(), 1)
+        self.assertIsNone(door_app.state_store.get_timed_unlock('door-1'))
+        self.assertTrue(self.recovery(request_id).get_json()['locked'])
+
+    def test_recovery_survives_store_restart(self):
+        request_id = self.fail_button_unlock()
+        timer = door_app.state_store.get_timed_unlock('door-1')
+        door_app.state_store = DoorStateStore(door_app.state_store.path)
+        door_app._door_locks = defaultdict(threading.Lock)
+        self.assertEqual(door_app._recover_pending_requests(), 1)
+        self.assertEqual(door_app.state_store.get_timed_unlock('door-1'), timer)
+        self.assertEqual(self.recovery(request_id).get_json()['request_status'], 'completed')
+
+    def test_newer_web_lock_supersedes_failed_unlock(self):
+        request_id = self.fail_button_unlock()
+        response = self.client.post('/api/toggle', json={'door_id':'door-1', 'lock':True})
+        self.assertEqual(response.status_code, 200)
+        calls = door_app.access_api.unlock_calls
+        self.assertEqual(door_app._recover_pending_requests(), 1)
+        self.assertEqual(door_app.access_api.unlock_calls, calls)
+        self.assertEqual(self.recovery(request_id).get_json()['resolution'], 'superseded')
+
+    def test_newer_web_intent_blocks_old_unlock_even_if_status_read_failed(self):
+        request_id = self.fail_button_unlock()
+        door_app.access_api.fail_list = True
+        response = self.client.post('/api/toggle', json={'door_id':'door-1', 'lock':True})
+        self.assertEqual(response.status_code, 500)
+        door_app.access_api.fail_list = False
+        calls = door_app.access_api.unlock_calls
+        self.assertEqual(door_app._recover_pending_requests(), 1)
+        self.assertEqual(door_app.access_api.unlock_calls, calls)
+        self.assertEqual(self.recovery(request_id).get_json()['resolution'], 'superseded')
+
+    def test_newer_timed_unlock_survives_old_failed_lock(self):
+        self.post_toggle()
+        door_app.access_api.fail_lock = True
+        request_id = str(uuid.uuid4())
+        self.assertEqual(self.post_toggle(request_id).status_code, 503)
+        door_app.access_api.fail_lock = False
+        self.assertEqual(self.client.post('/api/timed-unlock', json={'door_id':'door-1', 'minutes':60}).status_code, 200)
+        timer = door_app.state_store.get_timed_unlock('door-1')
+        calls = door_app.access_api.lock_calls
+        self.assertEqual(door_app._recover_pending_requests(), 1)
+        self.assertEqual(door_app.access_api.lock_calls, calls)
+        self.assertEqual(door_app.state_store.get_timed_unlock('door-1'), timer)
+        self.assertEqual(self.recovery(request_id).get_json()['lock_at'], timer['lock_at'])
+
+    def test_deadline_expiry_never_retries_unlock(self):
+        request_id = self.fail_button_unlock()
+        future = utc_now() + timedelta(hours=4)
+        calls = door_app.access_api.unlock_calls
+        self.assertEqual(door_app._sweep_expired_unlocks(future), 1)
+        self.assertEqual(door_app._recover_pending_requests(), 1)
+        self.assertEqual(door_app.access_api.unlock_calls, calls)
+        self.assertTrue(self.recovery(request_id).get_json()['locked'])
+
+    def test_fault_before_dispatch_does_not_create_new_action(self):
+        door_app.access_api.fail_list = True
+        request_id = str(uuid.uuid4())
+        self.assertEqual(self.post_toggle(request_id).status_code, 503)
+        self.assertEqual(door_app._recover_pending_requests(), 0)
+        door_app.access_api.fail_list = False
+        self.assertEqual(door_app._recover_pending_requests(), 1)
+        self.assertEqual(door_app.access_api.unlock_calls, 0)
+        self.assertEqual(self.recovery(request_id).get_json()['resolution'], 'not_dispatched')
+
+    def test_predispatch_fault_preserves_existing_unlock(self):
+        self.post_toggle()
+        timer = door_app.state_store.get_timed_unlock('door-1')
+        door_app.access_api.fail_list = True
+        request_id = str(uuid.uuid4())
+        self.assertEqual(self.post_toggle(request_id).status_code, 503)
+        self.assertEqual(door_app._recover_pending_requests(), 0)
+        self.assertEqual(door_app.state_store.get_timed_unlock('door-1'), timer)
+        door_app.access_api.fail_list = False
+        self.assertEqual(door_app._recover_pending_requests(), 1)
+        self.assertEqual(door_app.access_api.unlock_calls, 1)
+        self.assertEqual(door_app.access_api.lock_calls, 0)
+        self.assertEqual(door_app.state_store.get_timed_unlock('door-1'), timer)
+
+    def test_expired_intent_cannot_unlock_even_before_sweeper(self):
+        self.fail_button_unlock()
+        calls = door_app.access_api.unlock_calls
+        future = utc_now() + timedelta(hours=4)
+        with patch('state_store.utc_now', return_value=future), patch.object(door_app, 'utc_now', return_value=future):
+            self.assertEqual(door_app._recover_pending_requests(), 0)
+            self.assertEqual(door_app.access_api.unlock_calls, calls)
+            self.assertEqual(door_app._sweep_expired_unlocks(future), 1)
+            self.assertEqual(door_app._recover_pending_requests(), 1)
+
+    def test_offline_controller_cannot_cancel_pending_unlock_deadline(self):
+        self.fail_button_unlock()
+        timer = door_app.state_store.get_timed_unlock('door-1')
+        door_app.access_api.fail_list = True
+        self.assertEqual(door_app._recover_pending_requests(), 0)
+        self.assertEqual(door_app.state_store.get_timed_unlock('door-1'), timer)
+
+    def test_other_process_lock_blocks_background_recovery(self):
+        self.fail_button_unlock()
+        independent = DoorStateStore(door_app.state_store.path).operation_lock('door-1')
+        with independent:
+            self.assertEqual(door_app._recover_pending_requests(), 0)
+        self.assertEqual(door_app._recover_pending_requests(), 1)
+
+    def test_recovery_keeps_legacy_unknown_pending(self):
+        request_id = str(uuid.uuid4())
+        door_app.state_store.begin_button_request(request_id, 'button-test-01', 'door-1')
+        self.assertEqual(door_app._recover_pending_requests(), 0)
+        self.assertEqual(self.recovery(request_id).get_json()['request_status'], 'pending')
+
     def test_expired_deadline_retries_until_lock_is_confirmed(self):
         now = utc_now()
         door_app.access_api.doors["door-1"]["door_lock_relay_status"] = "unlock"
@@ -314,6 +607,14 @@ class SafetyReconciliationTests(unittest.TestCase):
         )
         result = safety.run_safety_check(store=self.store, now=now)
         self.assertEqual(result["preserved"], 1)
+        self.assertEqual(self.access.lock_calls, 0)
+
+    def test_valid_timer_preserved_while_relay_still_reports_locked(self):
+        now = utc_now()
+        timer = self.store.save_timed_unlock('door-1', 'Main', now, now + timedelta(hours=3), 180, 'button:button-test-01')
+        result = safety.run_safety_check(store=self.store, now=now)
+        self.assertEqual(result['preserved'], 1)
+        self.assertEqual(self.store.get_timed_unlock('door-1'), timer)
         self.assertEqual(self.access.lock_calls, 0)
 
     def test_overdue_unlock_is_locked_and_cleaned(self):

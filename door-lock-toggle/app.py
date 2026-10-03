@@ -26,7 +26,7 @@ from flask import Flask, g, jsonify, render_template_string, request
 import config
 import access_api
 import audit_helper
-from state_store import DoorStateStore, to_iso, utc_now
+from state_store import DoorStateStore, from_iso, to_iso, utc_now
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 log = logging.getLogger("app")
@@ -47,6 +47,7 @@ DEADLINE_SWEEP_INTERVAL = float(getattr(config, "DEADLINE_SWEEP_INTERVAL", 15))
 BUTTON_REQUEST_TTL_HOURS = int(getattr(config, "BUTTON_REQUEST_TTL_HOURS", 24))
 DOOR_CONFIRM_ATTEMPTS = int(getattr(config, "DOOR_CONFIRM_ATTEMPTS", 3))
 DOOR_CONFIRM_DELAY = float(getattr(config, "DOOR_CONFIRM_DELAY", 0.25))
+BUTTON_CONFIRM_SECONDS = max(0, min(15, float(getattr(config, "BUTTON_CONFIRM_SECONDS", 10))))
 
 if not 1 <= BUTTON_UNLOCK_MINUTES <= 480:
     raise ValueError("BUTTON_UNLOCK_MINUTES must be between 1 and 480")
@@ -72,6 +73,8 @@ class DoorConfirmationError(RuntimeError):
 
 def _get_door_lock(door_id):
     with _door_locks_guard:
+        if door_id not in _door_locks:
+            _door_locks[door_id] = state_store.operation_lock(door_id)
         return _door_locks[door_id]
 
 
@@ -107,9 +110,11 @@ def _cached_door(door_id):
     return door, max(0.0, (utc_now() - refreshed_at).total_seconds()), error
 
 
-def _confirm_door_state(door_id, locked):
+def _confirm_door_state(door_id, locked, settle_seconds=0):
     last_error = None
-    for attempt in range(max(1, DOOR_CONFIRM_ATTEMPTS)):
+    deadline = time.monotonic() + settle_seconds
+    attempt = 0
+    while True:
         try:
             summary = _find_live_door(door_id)
             confirmed = summary["lockRule"] == ("lock" if locked else "unlock")
@@ -121,12 +126,29 @@ def _confirm_door_state(door_id, locked):
             )
         except Exception as exc:
             last_error = exc
-        if attempt + 1 < max(1, DOOR_CONFIRM_ATTEMPTS):
-            time.sleep(max(0, DOOR_CONFIRM_DELAY))
+        attempt += 1
+        if attempt >= max(1, DOOR_CONFIRM_ATTEMPTS) and time.monotonic() >= deadline:
+            break
+        time.sleep(max(0.5 if settle_seconds else 0, DOOR_CONFIRM_DELAY))
     raise DoorConfirmationError(f"UniFi did not confirm door state: {last_error}")
 
 
-def _command_and_confirm(door_id, locked):
+def _record_command_intent(door_id, locked, source="web", request_id=None):
+    timer = state_store.get_timed_unlock(door_id)
+    latest = state_store.record_intent(door_id, locked, source, request_id,
+                                     timer["lock_at"] if timer and not locked else None)
+    if request_id:
+        row = state_store.get_button_request(request_id)
+        intent = dict(row["result"])
+        intent.update(operation_id=latest["operation_id"], lock_at=latest["lock_at"])
+        state_store.set_button_intent(request_id, intent)
+    return latest
+
+
+def _command_and_confirm(door_id, locked, settle_seconds=0, request_id=None,
+                         source="web", record_intent=True):
+    if record_intent:
+        _record_command_intent(door_id, locked, source, request_id)
     command_error = None
     try:
         if locked:
@@ -137,7 +159,7 @@ def _command_and_confirm(door_id, locked):
         command_error = exc
 
     try:
-        summary = _confirm_door_state(door_id, locked)
+        summary = _confirm_door_state(door_id, locked, settle_seconds)
     except Exception:
         if command_error is not None:
             raise command_error
@@ -152,13 +174,14 @@ def _command_and_confirm(door_id, locked):
     return summary
 
 
-def _lock_and_clear_deadline(door_id):
-    summary = _command_and_confirm(door_id, locked=True)
+def _lock_and_clear_deadline(door_id, settle_seconds=0, request_id=None):
+    summary = _command_and_confirm(door_id, locked=True, settle_seconds=settle_seconds,
+                                   request_id=request_id, source="button" if request_id else "web")
     state_store.delete_timed_unlock(door_id)
     return summary
 
 
-def start_timed_unlock(door_id, door_name, minutes, source="web", request_id=None):
+def start_timed_unlock(door_id, door_name, minutes, source="web", request_id=None, settle_seconds=0):
     unlock_at = utc_now()
     lock_at = unlock_at + timedelta(minutes=int(minutes))
     row = state_store.save_timed_unlock(
@@ -171,11 +194,12 @@ def start_timed_unlock(door_id, door_name, minutes, source="web", request_id=Non
         request_id=request_id,
     )
     try:
-        _command_and_confirm(door_id, locked=False)
+        _command_and_confirm(door_id, locked=False, settle_seconds=settle_seconds,
+                             request_id=request_id, source=source)
     except Exception:
         try:
             current = _find_live_door(door_id)
-            if current["lockRule"] == "lock":
+            if current["lockRule"] == "lock" and request_id is None:
                 state_store.delete_timed_unlock(door_id)
         except Exception:
             pass
@@ -201,8 +225,12 @@ def _sweep_expired_unlocks(now=None):
         if not door_lock.acquire(blocking=False):
             continue
         try:
+            # The row may have been replaced while waiting for another process.
+            current_timer = state_store.get_timed_unlock(door_id)
+            if current_timer != row:
+                continue
             log.warning("Timed unlock expired for %s; enforcing lock", row["door_name"])
-            summary = _command_and_confirm(door_id, locked=True)
+            summary = _command_and_confirm(door_id, locked=True, source="deadline")
             state_store.delete_timed_unlock(door_id)
             audit_helper.write(
                 "auto_relock",
@@ -232,10 +260,13 @@ def _cache_loop():
 
 def _deadline_loop():
     while not _workers_stop.wait(max(1, DEADLINE_SWEEP_INTERVAL)):
-        _sweep_expired_unlocks()
-        state_store.prune_button_requests(
-            older_than=timedelta(hours=max(1, BUTTON_REQUEST_TTL_HOURS))
-        )
+        for work in (_sweep_expired_unlocks, _recover_pending_requests):
+            try:
+                work()
+            except Exception:
+                log.exception("Background reconciliation failed; will retry")
+        # Retain request outcomes for devices that reconnect after long outages.
+        # Recovery must not confuse a pruned request with one never received.
 
 
 def start_background_workers():
@@ -344,6 +375,7 @@ def api_toggle():
         return jsonify({"error": "lock must be a boolean"}), 400
     try:
         with _get_door_lock(door_id):
+            _record_command_intent(door_id, should_lock, "web:requested")
             door = _find_live_door(door_id)
             if should_lock:
                 confirmed = _lock_and_clear_deadline(door_id)
@@ -370,6 +402,7 @@ def api_timed_unlock():
     minutes = int(minutes)
     try:
         with _get_door_lock(door_id):
+            _record_command_intent(door_id, False, "web:timed-requested")
             door = _find_live_door(door_id)
             row = start_timed_unlock(door_id, door["name"], minutes, source="web")
             audit_helper.write(
@@ -398,6 +431,7 @@ def api_cancel_timer():
     if not door_id: return jsonify({"error": "door_id required"}), 400
     try:
         with _get_door_lock(door_id):
+            _record_command_intent(door_id, True, "web:cancel-requested")
             entry = state_store.get_timed_unlock(door_id)
             door = _find_live_door(door_id)
             _lock_and_clear_deadline(door_id)
@@ -427,9 +461,12 @@ def api_lock_all():
         for door in doors:
             with _get_door_lock(door["id"]):
                 try:
+                    _record_command_intent(door["id"], True, "web:lock-all-requested")
+                    door = _find_live_door(door["id"])
                     if door["isUnlocked"]:
                         changed.append(_lock_and_clear_deadline(door["id"]))
                     else:
+                        _record_command_intent(door["id"], True, "web:lock-all")
                         state_store.delete_timed_unlock(door["id"])
                 except Exception as exc:
                     failures.append({"door_id": door["id"], "error": str(exc)})
@@ -471,6 +508,29 @@ def api_button_state():
     if not _authorize_button_door(door_id):
         return jsonify({"error": "forbidden for this door"}), 403
 
+    # Read-only recovery lookup on the existing GET-only HTTPS route. Never
+    # execute or reconcile a command here, and never infer success from state.
+    if "request_id" in request.args:
+        try:
+            request_id = str(uuid.UUID(request.args["request_id"]))
+        except (ValueError, TypeError):
+            return jsonify({"error": "request_id must be a UUID"}), 400
+        row = state_store.get_button_request(request_id)
+        if row is None:
+            return jsonify({"door_id": door_id, "request_id": request_id,
+                            "request_status": "unknown"})
+        if row["device_id"] != g.button_device_id or row["door_id"] != door_id:
+            return jsonify({"error": "request not found"}), 404
+        status = {"locked": "completed", "unlocked_180": "completed", "auto_resolved": "completed",
+                  "operator_reconciled_locked": "operator_resolved"}.get(row["action_taken"])
+        if status is None:
+            return jsonify({"door_id": door_id, "request_id": request_id,
+                            "request_status": "pending"})
+        result = dict(row["result"])
+        result.update(door_id=door_id, request_id=request_id,
+                      request_status=status, replayed=True)
+        return jsonify(result)
+
     door, cache_age, cache_error = _cached_door(door_id)
     if cache_age is None or cache_age > DOOR_CACHE_MAX_AGE:
         return jsonify({
@@ -494,13 +554,128 @@ def api_button_state():
     })
 
 
-def _existing_button_result(request_id, device_id, door_id):
+def _recover_one_request(existing, allow_command=True):
+    """Caller holds the cross-process door lock. Never toggle or reset a timer."""
+    door_id = existing["door_id"]
+    intent = existing["result"]
+    latest = state_store.get_intent(door_id)
+    operation_id = intent.get("operation_id")
+    not_dispatched = intent.get("phase") == "reserved_v4"
+    if not not_dispatched and (not operation_id or not latest):
+        return None  # Legacy/unknown intent needs operator review.
+    owns = not not_dispatched and latest["operation_id"] == operation_id
+    timer = state_store.get_timed_unlock(door_id)
+    live = _find_live_door(door_id)
+    if live["lockRule"] not in ("lock", "unlock"):
+        return None
+    locked = live["lockRule"] == "lock"
+    if owns:
+        target = intent["target_locked"]
+        if target:
+            if timer != intent.get("prior_timer"):
+                return None
+        elif not (timer and timer["request_id"] == existing["request_id"] and
+                  timer["lock_at"] == intent.get("lock_at") and
+                  state_store.is_valid_active_unlock(timer)):
+            return None  # Expiry is handled by the deadline sweeper, never unlock.
+        if locked != target:
+            if not allow_command:
+                return None
+            # Recheck expiry immediately before retrying an explicit unlock.
+            if not target and not state_store.is_valid_active_unlock(timer):
+                return None
+            live = _command_and_confirm(door_id, target,
+                settle_seconds=BUTTON_CONFIRM_SECONDS, record_intent=False)
+            locked = live["lockRule"] == "lock"
+        if target:
+            state_store.delete_timed_unlock(door_id)
+            timer = None
+        resolution = "original_intent_confirmed"
+    else:
+        # Never act on a superseded request. Wait for the newer intent's state.
+        if latest and locked != latest["target_locked"]:
+            return None
+        resolution = "not_dispatched" if not_dispatched else "superseded"
+    # V3 requires a real deadline for an unlocked terminal result. Unscheduled
+    # external unlocks cannot safely be encoded; keep those for operator review.
+    if not locked and not state_store.is_valid_active_unlock(timer):
+        return None
+    result = dict(door_id=door_id, request_id=existing["request_id"],
+                  locked=locked, lock_at=None if locked else timer["lock_at"],
+                  resolution=resolution)
+    state_store.complete_button_request(existing["request_id"], "auto_resolved", result)
+    log.info("Button recovery %s: %s", existing["request_id"], resolution)
+    return result
+
+
+def _recover_pending_requests():
+    recovered = 0
+    for candidate in state_store.pending_requests():
+        settings = _configured_button_devices().get(candidate["device_id"], {})
+        if candidate["door_id"] not in settings.get("door_ids", []):
+            continue  # Do not reissue commands after device access was revoked.
+        lock = _get_door_lock(candidate["door_id"])
+        if not lock.acquire(blocking=False):
+            continue
+        try:
+            row = state_store.get_button_request(candidate["request_id"])
+            if row and row["action_taken"] == "pending":
+                if _recover_one_request(row):
+                    recovered += 1
+        except Exception:
+            log.exception("Button recovery deferred for %s; intent and deadline retained", candidate["request_id"])
+        finally:
+            lock.release()
+    return recovered
+
+
+def _reconcile_button_request(existing):
+    """Read-only controller reconciliation. Caller holds this door's lock.
+
+    Only recent requests with persisted direction can be reconciled. A lock
+    must not discard a replacement timer; an unlock needs its original timer.
+    No command is sent, no unlock deadline is extended, and direction is fixed.
+    """
+    intent = existing["result"]
+    if intent.get("operation_id"):
+        return _recover_one_request(existing, allow_command=False)
+    target = intent.get("target_locked")
+    age = (utc_now() - from_iso(existing["created_at"])).total_seconds()
+    if type(target) is not bool or not 0 <= age <= 90:
+        return None
+    door_id = existing["door_id"]
+    timer = state_store.get_timed_unlock(door_id)
+    if target:
+        if timer != intent.get("prior_timer"):
+            return None
+    elif not (timer and timer["request_id"] == existing["request_id"] and
+              state_store.is_valid_active_unlock(timer)):
+        return None
+    summary = _find_live_door(door_id)
+    if summary["lockRule"] != ("lock" if target else "unlock"):
+        return None
+    if target:
+        state_store.delete_timed_unlock(door_id)
+    result = {"door_id": door_id, "request_id": existing["request_id"],
+              "locked": target, "lock_at": None if target else timer["lock_at"]}
+    state_store.complete_button_request(existing["request_id"],
+                                       "locked" if target else "unlocked_180", result)
+    log.warning("Reconciled button request %s from live state; no command sent", existing["request_id"])
+    return result
+
+
+def _existing_button_result(request_id, device_id, door_id, reconcile=False):
     existing = state_store.get_button_request(request_id)
     if not existing:
         return None, None
     if existing["device_id"] != device_id or existing["door_id"] != door_id:
         return None, (jsonify({"error": "request_id conflicts with another request"}), 409)
     if existing["action_taken"] == "pending":
+        if reconcile:
+            result = _reconcile_button_request(existing)
+            if result is not None:
+                result["replayed"] = True
+                return result, None
         return None, (jsonify({"error": "request is still being reconciled"}), 409)
     result = dict(existing["result"])
     result["replayed"] = True
@@ -531,16 +706,18 @@ def api_button_toggle():
 
     device_id = g.button_device_id
     replay, conflict = _existing_button_result(request_id, device_id, door_id)
-    if conflict:
+    if conflict and conflict[0].get_json().get("error") != "request is still being reconciled":
         return conflict
     if replay:
         return jsonify(replay)
 
     door_lock = _get_door_lock(door_id)
     if not door_lock.acquire(blocking=False):
+        if conflict:
+            return conflict  # Same pending request: firmware may retry safely.
         return jsonify({"error": "another operation is in flight for this door"}), 409
     try:
-        replay, conflict = _existing_button_result(request_id, device_id, door_id)
+        replay, conflict = _existing_button_result(request_id, device_id, door_id, reconcile=True)
         if conflict:
             return conflict
         if replay:
@@ -548,10 +725,16 @@ def api_button_toggle():
         if not state_store.begin_button_request(request_id, device_id, door_id):
             return jsonify({"error": "request_id could not be reserved"}), 409
 
+        state_store.set_button_intent(request_id, {"phase": "reserved_v4"})
         door = _find_live_door(door_id)
         actor = f"button:{device_id}"
+        if door["lockRule"] in ("unlock", "lock"):
+            state_store.set_button_intent(request_id, {
+                "target_locked": door["lockRule"] == "unlock",
+                "prior_timer": state_store.get_timed_unlock(door_id),
+            })
         if door["lockRule"] == "unlock":
-            confirmed = _lock_and_clear_deadline(door_id)
+            confirmed = _lock_and_clear_deadline(door_id, settle_seconds=BUTTON_CONFIRM_SECONDS, request_id=request_id)
             action_taken = "locked"
             result = {
                 "door_id": door_id,
@@ -559,6 +742,7 @@ def api_button_toggle():
                 "lock_at": None,
                 "request_id": request_id,
             }
+            state_store.complete_button_request(request_id, action_taken, result)
             audit_helper.write(
                 "door_lock",
                 confirmed["name"],
@@ -572,6 +756,7 @@ def api_button_toggle():
                 BUTTON_UNLOCK_MINUTES,
                 source=actor,
                 request_id=request_id,
+                settle_seconds=BUTTON_CONFIRM_SECONDS,
             )
             action_taken = "unlocked_180"
             result = {
@@ -580,6 +765,7 @@ def api_button_toggle():
                 "lock_at": row["lock_at"],
                 "request_id": request_id,
             }
+            state_store.complete_button_request(request_id, action_taken, result)
             audit_helper.write(
                 "timed_door_unlock",
                 door["name"],
@@ -592,7 +778,6 @@ def api_button_toggle():
                 f"UniFi reported unknown lock state {door['lockRule']!r}"
             )
 
-        state_store.complete_button_request(request_id, action_taken, result)
         response = dict(result)
         response["replayed"] = False
         return jsonify(response)

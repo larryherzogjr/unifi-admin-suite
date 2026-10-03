@@ -44,11 +44,11 @@ def _live_summary(door_id):
     return None
 
 
-def run_safety_check(dry_run=False, store=None, now=None):
+def _run_safety_check_locked(dry_run=False, store=None, now=None, doors=None):
     """Reconcile live locks with durable deadlines and return result counts."""
     store = store or _state_store()
     now = now or utc_now()
-    doors = access_api.list_doors()
+    doors = doors if doors is not None else access_api.list_doors()
     needs_fix = []
     preserved = []
 
@@ -56,20 +56,17 @@ def run_safety_check(dry_run=False, store=None, now=None):
         door = access_api.door_summary(raw_door)
         row = store.get_timed_unlock(door["id"])
 
+        if store.is_valid_active_unlock(row, now):
+            preserved.append(door)
+            log.info("  PRESERVED: %-30s valid timed unlock until %s", door["name"], row["lock_at"])
+            continue
+
         if not door["isUnlocked"]:
             log.info("  OK:        %-30s  rule=%s", door["name"], door["lockRule"])
             if row and not dry_run:
+                store.record_intent(door["id"], True, "nightly-expired-timer")
                 store.delete_timed_unlock(door["id"])
                 log.info("  CLEANED:   stale timed-unlock row for %s", door["name"])
-            continue
-
-        if store.is_valid_active_unlock(row, now):
-            preserved.append(door)
-            log.info(
-                "  PRESERVED: %-30s  valid timed unlock until %s",
-                door["name"],
-                row["lock_at"],
-            )
             continue
 
         needs_fix.append(door)
@@ -94,6 +91,7 @@ def run_safety_check(dry_run=False, store=None, now=None):
     for door in needs_fix:
         command_error = None
         try:
+            store.record_intent(door["id"], True, "nightly-safety")
             access_api.lock_door(door["id"])
         except Exception as exc:
             command_error = exc
@@ -123,6 +121,23 @@ def run_safety_check(dry_run=False, store=None, now=None):
         "preserved": len(preserved),
         "candidates": len(needs_fix),
     }
+
+
+def run_safety_check(dry_run=False, store=None, now=None):
+    """Serialize each fresh check/action with Flask and background recovery."""
+    store = store or _state_store()
+    totals = dict(fixed=0, failed=0, preserved=0, candidates=0)
+    for initial in access_api.list_doors():
+        door_id = initial["id"]
+        with store.operation_lock(door_id):
+            current = next((d for d in access_api.list_doors() if d["id"] == door_id), None)
+            if current is None:
+                totals["failed"] += 1
+                continue
+            result = _run_safety_check_locked(dry_run, store, now, [current])
+            for key in totals:
+                totals[key] += result[key]
+    return totals
 
 
 def main():

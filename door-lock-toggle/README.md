@@ -100,8 +100,82 @@ Authorization: Bearer <device-token>
 
 The toggle body contains only `door_id`, a UUID `request_id`, and optionally
 `duration_min: 180`. The server reads the live relay state and chooses the
-direction atomically. Completed request IDs are retained for 24 hours so a
-network retry replays the result instead of toggling twice.
+direction atomically. Request IDs and outcomes are retained so a network retry
+replays the result instead of toggling twice. Automatic 24-hour pruning is
+disabled for network recovery after long outages; plan database storage/backup
+accordingly. Do not manually prune records still needed by deployed devices.
+
+Button commands allow a ten-second controller-state settling window
+(`BUTTON_CONFIRM_SECONDS`, clamped to 0–15 seconds), in addition to the
+configured minimum confirmation attempts. Only reads are repeated. Controller
+request timeouts still apply; this is not an absolute HTTP wall-clock limit.
+The chosen direction is persisted before sending a command. A retry of a
+pending request can reconcile its original target from live state within 90
+seconds, without sending another command. Unlock reconciliation requires that
+request's original unexpired timer; lock reconciliation refuses to remove a
+replacement timer. Uncertain button unlocks retain their relock deadline.
+Confirmed results are saved before audit enrichment, so a slow or failed audit
+lookup does not leave an otherwise completed request pending.
+
+Unresolved requests are never pruned automatically. Legacy requests without
+saved intent, or requests outside the reconciliation window, require operator
+investigation. Current live state alone is not proof that an old command
+succeeded. Resolve such records explicitly with an operator recovery note,
+after confirming current state and deadlines; do not replay or re-toggle them.
+An already-latched v2 device safety stop still requires its documented exact-ID
+offline USB recovery. No server change can remotely clear that local latch.
+
+### V3 network recovery
+
+`GET /api/button/v1/state?door_id=<uuid>&request_id=<uuid>` uses the same scoped
+Bearer authentication and existing GET-only proxy route. It reads the stored
+request outcome only: it never sends a command, infers completion from current
+door state, or extends/deletes a timer. It returns `request_status` of
+`completed`, `operator_resolved`, `pending`, or `unknown`; terminal results also
+include the recorded `locked`, `lock_at`, and `replayed: true` fields. Foreign
+device/door request IDs are rejected. This historical lookup does not depend
+on the current-state cache; normal state polling is a separate request.
+
+V3 devices can clear a persisted stop when the exact request is recorded as
+completed or explicitly operator-resolved, including after a reboot. They then
+read current state before showing red/green and require release before a new
+press. Unknown or unresolved outcomes remain stopped: an operator must review
+server records and explicitly resolve them remotely. This does not introduce
+an unauthenticated web recovery button; operator resolution remains a protected
+server administration operation. Storage/firmware corruption may still require
+physical access. Never fabricate success or resubmit a toggle to clear a stop.
+
+### Intent-preserving background recovery
+
+The server checks pending requests in its existing deadline worker (normally
+every 15 seconds; controller calls can extend a pass). New actions get a durable
+per-door operation ID before controller commands. Button retries, web actions,
+deadline enforcement, and the nightly safety job share cross-process per-door
+file locks under `STATE_DB_PATH + '.locks'`. All must run as the same service
+account with access to that directory. Newer tracked actions supersede older
+requests, including web actions whose initial status read fails.
+
+Recovery repeats only the original explicit lock/unlock, never a toggle.
+Unlock retries require the original timer and preserve every timer field,
+including its deadline. An expired timer is never reopened; the deadline worker
+enforces locking. Lock retries retain the timer until lock confirmation succeeds.
+Controller outages retain both the request and timer. Valid timers are preserved
+by nightly safety even if the relay still reports locked during a delayed unlock.
+
+A superseded request cannot issue a command or remove a replacement timer.
+It can be resolved after fresh state agrees with the newer tracked intent.
+V3 receives a compatible `completed` result with an additional `resolution`
+field (`original_intent_confirmed`, `superseded`, or `not_dispatched`) and then
+polls current state. It never treats the historical result as current indication.
+No firmware change, USB connection, cron entry, or proxy change is required.
+
+Limits: legacy requests without durable intent, records absent from the server,
+unknown relay states, and supersession by an untimed unlock without a valid
+deadline are not guessed away. The last case cannot be represented by v3's
+unlocked-result validator. Actions made directly in UniFi outside this suite
+are not ordered by the server's intent ledger. These cases may require remote
+operator review. Revoked device scope prevents automatic command reissue.
+This reduces routine intervention; it does not promise recovery from every fault.
 
 State polling is served from a five-second controller cache. Responses older
 than 30 seconds are rejected with HTTP 503 so a button cannot display stale

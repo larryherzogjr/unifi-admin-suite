@@ -6,6 +6,9 @@ import json
 import os
 import sqlite3
 import threading
+import fcntl
+import hashlib
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -76,6 +79,10 @@ class DoorStateStore:
                         ON timed_unlocks(lock_at);
                     CREATE INDEX IF NOT EXISTS idx_button_requests_created_at
                         ON button_requests(created_at);
+                    CREATE TABLE IF NOT EXISTS door_intents (
+                        door_id TEXT PRIMARY KEY,
+                        intent_json TEXT NOT NULL
+                    );
                     """
                 )
             try:
@@ -201,6 +208,31 @@ class DoorStateStore:
             result["result"] = json.loads(result.pop("result_json"))
         return result
 
+    def operation_lock(self, door_id):
+        directory = Path(self.path + '.locks')
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return DoorOperationLock(directory / hashlib.sha256(door_id.encode()).hexdigest())
+
+    def record_intent(self, door_id, locked, source, request_id=None, lock_at=None):
+        intent = dict(operation_id=str(uuid.uuid4()), target_locked=locked,
+                      source=source, request_id=request_id, lock_at=lock_at,
+                      created_at=to_iso(utc_now()))
+        with self._connect() as connection:
+            connection.execute('INSERT INTO door_intents VALUES (?, ?) '
+                'ON CONFLICT(door_id) DO UPDATE SET intent_json=excluded.intent_json',
+                (door_id, json.dumps(intent)))
+        return intent
+
+    def get_intent(self, door_id):
+        with self._connect() as connection:
+            row = connection.execute('SELECT intent_json FROM door_intents WHERE door_id=?', (door_id,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def pending_requests(self):
+        with self._connect() as connection:
+            rows = connection.execute("SELECT request_id FROM button_requests WHERE action_taken='pending' ORDER BY created_at").fetchall()
+        return [self.get_button_request(row[0]) for row in rows]
+
     def save_button_request(
         self,
         request_id: str,
@@ -270,12 +302,63 @@ class DoorStateStore:
         if cursor.rowcount != 1:
             raise RuntimeError(f"button request {request_id} was not pending")
 
+    def set_button_intent(self, request_id: str, intent: dict) -> None:
+        """Persist the chosen direction before a command; never recompute a toggle."""
+        with self._connect() as connection:
+            cursor = connection.execute(
+                "UPDATE button_requests SET result_json = ? "
+                "WHERE request_id = ? AND action_taken = 'pending'",
+                (json.dumps(intent, sort_keys=True), request_id),
+            )
+        if cursor.rowcount != 1:
+            raise RuntimeError("request intent could not be saved")
+
     def prune_button_requests(
         self, older_than: timedelta = timedelta(hours=24), now: datetime | None = None
     ) -> int:
         cutoff = to_iso((now or utc_now()) - older_than)
         with self._connect() as connection:
             cursor = connection.execute(
-                "DELETE FROM button_requests WHERE created_at < ?", (cutoff,)
+                "DELETE FROM button_requests WHERE created_at < ? AND action_taken != 'pending'", (cutoff,)
             )
         return cursor.rowcount
+
+
+class DoorOperationLock:
+    """Cross-process lock shared by Flask workers and the nightly safety job."""
+    def __init__(self, path):
+        self.path = path
+        self.local = threading.Lock()
+        self.fd = None
+
+    def acquire(self, blocking=True):
+        if not self.local.acquire(blocking=blocking):
+            return False
+        fd = None
+        try:
+            fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+            self.fd = fd
+            return True
+        except BlockingIOError:
+            if fd is not None:
+                os.close(fd)
+            self.local.release()
+            return False
+        except Exception:
+            if fd is not None:
+                os.close(fd)
+            self.local.release()
+            raise
+
+    def release(self):
+        os.close(self.fd)
+        self.fd = None
+        self.local.release()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *args):
+        self.release()

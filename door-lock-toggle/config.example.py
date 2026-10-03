@@ -35,6 +35,7 @@ DOOR_CACHE_MAX_AGE = 30                 # Button treats older state as unavailab
 DEADLINE_SWEEP_INTERVAL = 15            # Seconds between overdue relock attempts
 DOOR_CONFIRM_ATTEMPTS = 3
 DOOR_CONFIRM_DELAY = 0.25               # Seconds between confirmation reads
+BUTTON_CONFIRM_SECONDS = 10            # Extra settle window for physical-button commands (0-15)
 
 # Physical button API. The duration is fixed server-side. Each device token is
 # restricted to explicit UniFi door UUIDs from GET /api/list.
