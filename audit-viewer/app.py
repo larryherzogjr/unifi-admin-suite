@@ -82,7 +82,15 @@ def _load_all_entries(days=None):
 # ── HTML Template ──
 PAGE_TEMPLATE = r"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Audit Log Viewer</title><link rel="stylesheet" href="/static/suite.css"></head><body><header class="suite-header"><div><a class="suite-brand" data-portal-link href="/">UniFi Admin Suite</a><h1>Audit Log</h1><p>Camera and door action history · Read only</p></div><a class="btn" data-portal-link href="/">Admin portal</a></header><main class="container"><div class="audit-controls"><label>Search history<input type="search" class="search-box" id="search" placeholder="Device, reason, IP, hostname or action"></label><div class="filter-group" aria-label="Category"><span>Category</span><button class="filter-btn" data-filter="all">All</button><button class="filter-btn" data-filter="camera">Cameras</button><button class="filter-btn" data-filter="door">Doors</button></div><div class="filter-group" aria-label="Time period"><span>Period</span>{% for value, label in [(1,'Today'),(7,'7 days'),(30,'30 days'),(0,'All time')] %}<button class="filter-btn {{ 'active' if days == value else '' }}" aria-pressed="{{ 'true' if days == value else 'false' }}" data-days="{{ value }}">{{ label }}</button>{% endfor %}<button id="auditRefresh">Refresh</button></div></div><div class="stats" id="stats" role="status">{{ entries | length }} entries</div>
+<title>Audit Log Viewer</title><link rel="stylesheet" href="/static/suite.css">{% include 'grace/portal-assets.html' %}
+</head><body class="gf gf-unifi">
+{% set active_tool = 'unifi' %}
+{% include 'grace/portal.html' %}
+<div class="gf-page">
+<header class="suite-header gf-title"><div><h1>Audit Log</h1><p>Camera and door action history · Read only</p></div><a class="btn" data-portal-link href="/">Admin portal</a></header>
+{% set current_operation = 'audit-log' %}
+{% include 'operations.html' %}
+<main id="gf-main" class="container"><div class="audit-controls"><label>Search history<input type="search" class="search-box" id="search" placeholder="Device, reason, IP, hostname or action"></label><div class="filter-group" aria-label="Category"><span>Category</span><button class="filter-btn" data-filter="all">All</button><button class="filter-btn" data-filter="camera">Cameras</button><button class="filter-btn" data-filter="door">Doors</button></div><div class="filter-group" aria-label="Time period"><span>Period</span>{% for value, label in [(1,'Today'),(7,'7 days'),(30,'30 days'),(0,'All time')] %}<button class="filter-btn {{ 'active' if days == value else '' }}" aria-pressed="{{ 'true' if days == value else 'false' }}" data-days="{{ value }}">{{ label }}</button>{% endfor %}<button id="auditRefresh">Refresh</button></div></div><div class="stats" id="stats" role="status">{{ entries | length }} entries</div>
 
 <div class="entry-list" id="entry-list">
 
@@ -114,6 +122,7 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html>
 {% endfor %}
 </div><div class="empty-state" id="noMatches" hidden>No matching entries in this period. <button id="clearAudit">Clear filters</button></div>
 </main>
+</div>
 
 <script src="/static/audit.js"></script>
 </body></html>"""

@@ -1,0 +1,11 @@
+{% set operations = [
+  ('camera-privacy','Cameras','cameras'), ('door-lock','Doors','doors'),
+  ('network-monitor','Monitor','monitor'), ('audit-log','Audit','audit')
+] %}
+<nav class="tabs operation-tabs" aria-label="UniFi tools">
+  {% for key, name, path in operations %}
+    <a class="tab" data-gf-operation="{{ key }}"
+       {% if key == current_operation %}aria-current="page" href="{{ request.path }}"
+       {% else %}hidden href="https://home.grace/{{ path }}/"{% endif %}>{{ name }}</a>
+  {% endfor %}
+</nav>

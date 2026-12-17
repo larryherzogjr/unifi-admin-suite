@@ -17,3 +17,7 @@ if __name__ == '__main__':
         target.mkdir(exist_ok=True)
         for name in names:
             shutil.copyfile(ROOT / 'ui' / name, target / name)
+        if service != 'admin-portal':
+            templates = ROOT / service / 'templates'
+            templates.mkdir(exist_ok=True)
+            shutil.copyfile(ROOT / 'ui' / 'operations.html', templates / 'operations.html')

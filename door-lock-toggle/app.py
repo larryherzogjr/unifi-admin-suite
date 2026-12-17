@@ -339,7 +339,15 @@ def _authorize_button_door(door_id):
     return True
 
 # ── HTML Template ──
-PAGE_TEMPLATE = r"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Doors · UniFi Admin Suite</title><link rel="stylesheet" href="/static/suite.css"></head><body><header class="suite-header"><div><a class="suite-brand" data-portal-link href="/">UniFi Admin Suite</a><h1>Doors</h1><p>Manage locks and temporary access.</p></div><a class="btn" data-portal-link href="/">Admin portal</a></header><main class="content"><section class="control-list" data-kind="door" data-base="/api">
+PAGE_TEMPLATE = r"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Doors · UniFi Admin Suite</title><link rel="stylesheet" href="/static/suite.css">{% include 'grace/portal-assets.html' %}
+</head><body class="gf gf-unifi">
+{% set active_tool = 'unifi' %}
+{% include 'grace/portal.html' %}
+<div class="gf-page">
+<header class="suite-header gf-title"><div><h1>Doors</h1><p>Manage locks and temporary access.</p></div><a class="btn" data-portal-link href="/">Admin portal</a></header>
+{% set current_operation = 'door-lock' %}
+{% include 'operations.html' %}
+<main id="gf-main" class="content"><section class="control-list" data-kind="door" data-base="/api">
 <div class="freshness" role="status">Checking for updates…</div>
 <div class="error-box service-error" {% if not error %}hidden{% endif %}>Door service unavailable. Check the connection and retry.</div>
 <div class="section-bar"><span class="section-summary"></span><div><button data-bulk="lock-all">Lock all doors</button> <button data-refresh>Refresh</button></div></div>
@@ -352,7 +360,8 @@ PAGE_TEMPLATE = r"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><
 <details class="device-details-toggle"><summary>Device details</summary><div class="item-meta">Model: {{ door.type or "Unknown" }} · Controller rule: {{ door.lockRule }}</div></details>
 <div class="timed-options" hidden><form><label>Duration<select class="time-select" data-duration><option value="5">5 minutes</option><option value="15" selected>15 minutes</option><option value="30">30 minutes</option><option value="60">1 hour</option><option value="120">2 hours</option><option value="custom">Custom</option></select></label><label data-custom-label hidden>Minutes (1–480)<input class="time-select" data-custom type="number" min="1" max="480" step="1" value="15"></label><label class="reason">Reason (optional)<input class="time-select" data-reason maxlength="500" placeholder="Add context for the audit log"></label><button class="primary" type="submit">Unlock temporarily</button></form><p class="time-preview"></p></div>
 <div class="timer-display" hidden><span data-countdown></span><button data-cancel>Lock now</button></div><div class="card-feedback" role="status"></div>
-</article>{% endfor %}</div><div class="empty-state" hidden>No matching doors. <button data-clear>Clear filters</button></div></section></main><div id="toast" class="toast" role="status"></div><script src="/static/controls.js"></script></body></html>"""
+</article>{% endfor %}</div><div class="empty-state" hidden>No matching doors. <button data-clear>Clear filters</button></div></section></main>
+</div><div id="toast" class="toast" role="status"></div><script src="/static/controls.js"></script></body></html>"""
 
 # ── Routes ──
 @app.route("/")

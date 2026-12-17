@@ -42,3 +42,14 @@ layout testing. Check desktop and 390px layouts, keyboard tab navigation, search
 and status filters, successful/failed timed actions, cancel-and-restore actions,
 custom duration limits, preserved form values, stale service state, and audit
 search retention after changing the date period.
+
+## Grace Free Portal
+
+Each Flask service now needs its own `templates/` and `static/` directories
+alongside `app.py`. This includes both `grace/` subdirectories. The sibling
+`grace-free-ui` repository maintains those copies with `python3 sync.py`.
+Run `python3 ui/sync_assets.py` for UniFi-specific changes, including
+`operations.html`. Both syncs are development tasks only.
+
+On home.grace, the session's visible tools determine which HTTPS service tabs
+appear. Direct connections keep the existing Admin portal link on port 8080.

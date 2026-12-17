@@ -63,10 +63,19 @@ PAGE = r"""
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Hardware Monitor</title>
 <link rel="stylesheet" href="/static/suite.css">
+{% include 'grace/portal-assets.html' %}
 </head>
-<body><header class="suite-header"><div><a class="suite-brand" data-portal-link href="/">UniFi Admin Suite</a><h1>Hardware Monitor</h1><p>Device health across Protect, Access, and Network</p></div><a class="btn" data-portal-link href="/">Admin portal</a></header><main class="container">
+<body class="gf gf-unifi">
+{% set active_tool = 'unifi' %}
+{% include 'grace/portal.html' %}
+<div class="gf-page">
+<header class="suite-header gf-title"><div><h1>Hardware Monitor</h1><p>Device health across Protect, Access, and Network</p></div><a class="btn" data-portal-link href="/">Admin portal</a></header>
+{% set current_operation = 'network-monitor' %}
+{% include 'operations.html' %}
+<main id="gf-main" class="container">
 <div class="summary"><button class="stat-card" data-status="all" aria-pressed="true"><span class="stat-value total" id="totalCount">—</span><br><span class="stat-label">All devices</span></button><button class="stat-card" data-status="online" aria-pressed="false"><span class="stat-value ok" id="onlineCount">—</span><br><span class="stat-label">Online</span></button><button class="stat-card" data-status="offline" aria-pressed="false"><span class="stat-value bad" id="offlineCount">—</span><br><span class="stat-label">Offline</span></button></div>
-<div class="list-tools"><label>Search devices<input type="search" id="deviceSearch" placeholder="Name or IP address"></label><button id="refresh">Refresh</button></div><div class="filters" id="filters" aria-label="Device type"></div><p class="freshness" id="lastUpdated" role="status">Loading device health…</p><div id="monitorError" class="error-box" role="alert" hidden></div><p class="stats" id="resultCount"></p><div class="device-grid" id="grid"></div><div class="empty-state" id="noDevices" hidden>No matching devices. <button id="clearDevices">Clear filters</button></div><div class="alert-status" id="alertStatus"></div></main><script src="/static/monitor.js"></script></body></html>"""
+<div class="list-tools"><label>Search devices<input type="search" id="deviceSearch" placeholder="Name or IP address"></label><button id="refresh">Refresh</button></div><div class="filters" id="filters" aria-label="Device type"></div><p class="freshness" id="lastUpdated" role="status">Loading device health…</p><div id="monitorError" class="error-box" role="alert" hidden></div><p class="stats" id="resultCount"></p><div class="device-grid" id="grid"></div><div class="empty-state" id="noDevices" hidden>No matching devices. <button id="clearDevices">Clear filters</button></div><div class="alert-status" id="alertStatus"></div></main>
+</div><script src="/static/monitor.js"></script></body></html>"""
 
 
 # -------------------------------------------------------------------------

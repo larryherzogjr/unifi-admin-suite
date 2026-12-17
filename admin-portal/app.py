@@ -72,13 +72,17 @@ PAGE_TEMPLATE = r"""
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>UniFi Admin Portal</title>
 <link rel="stylesheet" href="/static/suite.css">
+{% include 'grace/portal-assets.html' %}
 </head>
-<body>
+<body class="gf gf-unifi">
+{% set active_tool = 'unifi' %}
+{% include 'grace/portal.html' %}
+<div class="gf-page">
 
-<div class="header">
+<header class="header gf-title">
   <h1><span>UniFi</span> Admin Suite</h1>
   <div class="header-meta">Physical Security Management</div>
-</div>
+</header>
 
 <nav class="tabs" role="tablist" aria-label="Apps">
   <button class="tab active" data-panel="cameras" role="tab" aria-controls="panel-cameras" aria-selected="true">
@@ -111,7 +115,7 @@ PAGE_TEMPLATE = r"""
   </button>
 </nav>
 
-<main class="content">
+<main class="content" id="gf-main">
 
 <div class="panel active" id="panel-cameras"><section class="control-list" data-kind="camera" data-base="/api/cameras">
 <div class="freshness" role="status">Checking for updates…</div>
@@ -223,6 +227,7 @@ PAGE_TEMPLATE = r"""
   </div>
 
 </main>
+</div>
 
 <div class="toast" id="toast" role="status"></div>
 
